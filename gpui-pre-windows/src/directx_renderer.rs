@@ -1,10 +1,12 @@
 use std::{
+    collections::hash_map::Entry,
     ops::Range,
     slice,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Once, OnceLock},
 };
 
 use anyhow::{Context, Result};
+use collections::FxHashMap;
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
@@ -90,6 +92,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    surfaces: SurfacePipeline,
 }
 
 struct DirectXGlobalElements {
@@ -437,7 +440,7 @@ impl DirectXRenderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces, range),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -697,6 +700,12 @@ impl DirectXRenderer {
             )?;
         }
 
+        self.pipelines.surfaces.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &scene.surfaces,
+        )?;
+
         Ok(())
     }
 
@@ -842,11 +851,21 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
+    fn draw_surfaces(&mut self, surfaces: &[PaintSurface], range: Range<usize>) -> Result<()> {
+        if range.is_empty() {
             return Ok(());
         }
-        Ok(())
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines.surfaces.draw(
+            &devices.device,
+            &devices.device_context,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            surfaces,
+            range,
+        )
     }
 
     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
@@ -1018,6 +1037,7 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let surfaces = SurfacePipeline::new(device)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1030,6 +1050,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         })
     }
 }
@@ -1062,23 +1083,7 @@ impl DirectXGlobalElements {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
 
-        let sampler = unsafe {
-            let desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressV: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressW: D3D11_TEXTURE_ADDRESS_WRAP,
-                MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: D3D11_FLOAT32_MAX,
-            };
-            let mut output = None;
-            device.CreateSamplerState(&desc, Some(&mut output))?;
-            output
-        };
+        let sampler = create_sampler_state(device, D3D11_TEXTURE_ADDRESS_WRAP)?;
 
         Ok(Self {
             global_params_buffer,
@@ -1270,6 +1275,311 @@ impl<T> PipelineState<T> {
         );
         Ok(())
     }
+}
+
+/// Draws [`PaintSurface`]s, converting their NV12 textures to RGB.
+struct SurfacePipeline {
+    state: PipelineState<SurfaceSprite>,
+    /// Clamps rather than wraps, so that filtering never blends an edge of a video with the
+    /// opposite edge.
+    sampler: Option<ID3D11SamplerState>,
+    /// Whether the device can sample NV12 textures in shaders.
+    supported: bool,
+    views: SurfaceViews,
+}
+
+impl SurfacePipeline {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        Ok(Self {
+            state: PipelineState::new(
+                device,
+                "surface_pipeline",
+                ShaderModule::Surface,
+                4,
+                create_blend_state(device)?,
+            )?,
+            sampler: create_sampler_state(device, D3D11_TEXTURE_ADDRESS_CLAMP)?,
+            supported: can_draw_surfaces(device),
+            views: SurfaceViews::default(),
+        })
+    }
+
+    fn update_buffer(
+        &mut self,
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        surfaces: &[PaintSurface],
+    ) -> Result<()> {
+        self.views.start_frame(surfaces.is_empty());
+        if surfaces.is_empty() {
+            return Ok(());
+        }
+        let sprites = surfaces.iter().map(SurfaceSprite::new).collect::<Vec<_>>();
+        self.state.update_buffer(device, device_context, &sprites)
+    }
+
+    /// Draws each surface separately, since each has its own texture.
+    fn draw(
+        &mut self,
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        batch_params_buffer: &ID3D11Buffer,
+        surfaces: &[PaintSurface],
+        range: Range<usize>,
+    ) -> Result<()> {
+        if !self.supported {
+            return Ok(());
+        }
+        self.state
+            .ensure_range(range.start as u32, range.len() as u32)?;
+        set_pipeline_state(
+            device_context,
+            slice::from_ref(&self.state.instances.view),
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            &self.state.vertex,
+            &self.state.fragment,
+            &self.state.blend_state,
+            &self.state.depth_stencil_state,
+        );
+        unsafe { device_context.PSSetSamplers(1, Some(slice::from_ref(&self.sampler))) };
+        for index in range {
+            let Some(planes) = self.views.planes(device, surfaces[index].texture.texture()) else {
+                continue;
+            };
+            update_batch_start(device_context, batch_params_buffer, index as u32)?;
+            unsafe {
+                device_context.PSSetShaderResources(4, Some(planes));
+                device_context.DrawInstanced(4, 1, 0, 0);
+            }
+        }
+        // Bound views would keep their textures alive.
+        unsafe { device_context.PSSetShaderResources(4, Some(&[None, None])) };
+        Ok(())
+    }
+}
+
+/// How many frames with surfaces the views of a texture outlive its last use.
+const SURFACE_VIEW_RETENTION_FRAMES: u64 = 120;
+
+/// The shader resource views of the textures that surfaces showed recently, so that a texture
+/// shown in many frames, such as one of a video decoder's output textures, gets views once.
+#[derive(Default)]
+struct SurfaceViews {
+    /// Counts the frames that have surfaces.
+    frame: u64,
+    /// By the texture's address. Each entry keeps its texture alive, so no other texture can get
+    /// that address while the entry exists.
+    entries: FxHashMap<usize, SurfaceTextureViews>,
+    /// Whether a texture was skipped already. Only the first is logged.
+    skipped_texture: bool,
+}
+
+struct SurfaceTextureViews {
+    _texture: ID3D11Texture2D,
+    /// The luma and the chroma planes.
+    planes: [Option<ID3D11ShaderResourceView>; 2],
+    last_used_frame: u64,
+}
+
+impl SurfaceViews {
+    fn start_frame(&mut self, no_surfaces: bool) {
+        if no_surfaces {
+            self.entries.clear();
+            return;
+        }
+        self.frame += 1;
+        let frame = self.frame;
+        self.entries
+            .retain(|_, views| views.last_used_frame + SURFACE_VIEW_RETENTION_FRAMES >= frame);
+    }
+
+    /// Returns the views of `texture`'s planes, or `None` if they can't be created, for example
+    /// because the texture belongs to a device that GPUI replaced.
+    fn planes(
+        &mut self,
+        device: &ID3D11Device,
+        texture: &ID3D11Texture2D,
+    ) -> Option<&[Option<ID3D11ShaderResourceView>; 2]> {
+        let frame = self.frame;
+        match self.entries.entry(texture.as_raw() as usize) {
+            Entry::Occupied(entry) => {
+                let views = entry.into_mut();
+                views.last_used_frame = frame;
+                Some(&views.planes)
+            }
+            Entry::Vacant(entry) => match create_surface_views(device, texture) {
+                Ok(planes) => Some(
+                    &entry
+                        .insert(SurfaceTextureViews {
+                            _texture: texture.clone(),
+                            planes,
+                            last_used_frame: frame,
+                        })
+                        .planes,
+                ),
+                Err(error) => {
+                    if !self.skipped_texture {
+                        self.skipped_texture = true;
+                        log::warn!("Skipping a surface: {error:#}");
+                    }
+                    None
+                }
+            },
+        }
+    }
+}
+
+fn create_surface_views(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+) -> Result<[Option<ID3D11ShaderResourceView>; 2]> {
+    let texture_device = unsafe { texture.GetDevice() }?;
+    anyhow::ensure!(
+        &texture_device == device,
+        "its texture belongs to another Direct3D device"
+    );
+    // Direct3D 11 picks the plane of an NV12 texture by the view's format.
+    let luma = create_plane_view(device, texture, DXGI_FORMAT_R8_UNORM)
+        .context("Creating the luma view of a surface")?;
+    let chroma = create_plane_view(device, texture, DXGI_FORMAT_R8G8_UNORM)
+        .context("Creating the chroma view of a surface")?;
+    Ok([luma, chroma])
+}
+
+fn create_plane_view(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+) -> Result<Option<ID3D11ShaderResourceView>> {
+    let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+    let mut view = None;
+    unsafe { device.CreateShaderResourceView(texture, Some(&desc), Some(&mut view)) }?;
+    Ok(view)
+}
+
+/// Whether `device` can sample NV12 textures in shaders, which surfaces need. Logs once if it
+/// can't, or if its feature level is below 11.0, where support varies.
+fn can_draw_surfaces(device: &ID3D11Device) -> bool {
+    static LOG_ONCE: Once = Once::new();
+
+    let feature_level = unsafe { device.GetFeatureLevel() };
+    let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0) as u32;
+    let supported = unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
+        .is_ok_and(|support| support & required == required);
+    if !supported {
+        LOG_ONCE.call_once(|| {
+            log::warn!("Surfaces won't be drawn: this device can't sample NV12 textures")
+        });
+    } else if feature_level.0 < D3D_FEATURE_LEVEL_11_0.0 {
+        LOG_ONCE.call_once(|| {
+            log::warn!(
+                "Surfaces may not be drawn: the Direct3D feature level is {:#x}, below 11.0",
+                feature_level.0
+            )
+        });
+    }
+    supported
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct SurfaceSprite {
+    bounds: Bounds<ScaledPixels>,
+    content_mask: Bounds<ScaledPixels>,
+    corner_radii: Corners<ScaledPixels>,
+    /// Where `bounds` samples the texture, in texture coordinates.
+    texture_bounds: Bounds<f32>,
+    /// The texture coordinates of the first and last texel centers of the visible area of each
+    /// plane, so that filtering never reads the padding past it.
+    luma_clamp: [f32; 4],
+    chroma_clamp: [f32; 4],
+    /// The rows of the matrix that converts (Y', Cb, Cr, 1) to R'G'B'.
+    color_transform: [[f32; 4]; 3],
+    opacity: f32,
+    pad: [u32; 3],
+}
+
+impl SurfaceSprite {
+    fn new(surface: &PaintSurface) -> Self {
+        let texture_size = surface.texture.texture_size();
+        let visible_size = surface.texture.visible_size();
+        let width = texture_size.width.0 as f32;
+        let height = texture_size.height.0 as f32;
+        let visible_width = visible_size.width.0 as f32;
+        let visible_height = visible_size.height.0 as f32;
+        // Each chroma texel covers 2x2 luma texels.
+        let chroma_width = (visible_width / 2.).ceil();
+        let chroma_height = (visible_height / 2.).ceil();
+        let texture_bounds = surface.texture_bounds;
+        Self {
+            bounds: surface.bounds,
+            content_mask: surface.content_mask.bounds,
+            corner_radii: surface.corner_radii,
+            texture_bounds: Bounds {
+                origin: point(
+                    texture_bounds.origin.x / width,
+                    texture_bounds.origin.y / height,
+                ),
+                size: size(
+                    texture_bounds.size.width / width,
+                    texture_bounds.size.height / height,
+                ),
+            },
+            luma_clamp: [
+                0.5 / width,
+                0.5 / height,
+                (visible_width - 0.5) / width,
+                (visible_height - 0.5) / height,
+            ],
+            chroma_clamp: [
+                1. / width,
+                1. / height,
+                (chroma_width - 0.5) * 2. / width,
+                (chroma_height - 0.5) * 2. / height,
+            ],
+            color_transform: yuv_to_rgb_transform(surface.texture.color_space()),
+            opacity: surface.opacity,
+            pad: [0; 3],
+        }
+    }
+}
+
+/// The rows of the matrix that converts normalized 8-bit (Y', Cb, Cr, 1) to R'G'B'.
+fn yuv_to_rgb_transform(color_space: YuvColorSpace) -> [[f32; 4]; 3] {
+    let (kr, kb) = match color_space.matrix {
+        YuvMatrix::Bt709 => (0.2126, 0.0722),
+        YuvMatrix::Bt601 => (0.299, 0.114),
+    };
+    let kg = 1. - kr - kb;
+    let (luma_scale, luma_offset, chroma_scale) = match color_space.range {
+        YuvRange::Limited => (255. / 219., 16. / 255., 255. / 224.),
+        YuvRange::Full => (1., 0., 1.),
+    };
+    let chroma_offset = 128. / 255.;
+    let row = |cb: f32, cr: f32| {
+        let cb = cb * chroma_scale;
+        let cr = cr * chroma_scale;
+        [
+            luma_scale,
+            cb,
+            cr,
+            -(luma_scale * luma_offset + (cb + cr) * chroma_offset),
+        ]
+    };
+    [
+        row(0., 2. * (1. - kr)),
+        row(-2. * kb * (1. - kb) / kg, -2. * kr * (1. - kr) / kg),
+        row(2. * (1. - kb), 0.),
+    ]
 }
 
 /// Draws opaque rectangles ahead of everything else, writing depth so that
@@ -1593,6 +1903,28 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
 }
 
 #[inline]
+fn create_sampler_state(
+    device: &ID3D11Device,
+    address_mode: D3D11_TEXTURE_ADDRESS_MODE,
+) -> Result<Option<ID3D11SamplerState>> {
+    let desc = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: address_mode,
+        AddressV: address_mode,
+        AddressW: address_mode,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: D3D11_FLOAT32_MAX,
+    };
+    let mut output = None;
+    unsafe { device.CreateSamplerState(&desc, Some(&mut output)) }?;
+    Ok(output)
+}
+
+#[inline]
 fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11VertexShader> {
     unsafe {
         let mut shader = None;
@@ -1745,6 +2077,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        Surface,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1817,6 +2150,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSprite => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                },
+                ShaderModule::Surface => match target {
+                    ShaderTarget::Vertex => SURFACE_VERTEX_BYTES,
+                    ShaderTarget::Fragment => SURFACE_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -1898,7 +2235,57 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
+                ShaderModule::Surface => "surface",
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`, which brings in `gpui::test` in place of `#[test]`.
+    use super::yuv_to_rgb_transform;
+    use gpui::{YuvColorSpace, YuvMatrix, YuvRange};
+
+    fn convert(color_space: YuvColorSpace, ycbcr: [u8; 3]) -> [f32; 3] {
+        let ycbcr = [
+            ycbcr[0] as f32 / 255.,
+            ycbcr[1] as f32 / 255.,
+            ycbcr[2] as f32 / 255.,
+            1.,
+        ];
+        yuv_to_rgb_transform(color_space)
+            .map(|row| row.iter().zip(ycbcr).map(|(a, b)| a * b).sum::<f32>() * 255.)
+    }
+
+    fn assert_close(actual: [f32; 3], expected: [f32; 3]) {
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= 1.5,
+                "{actual} is not close to {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_yuv_to_rgb_transform() {
+        // The 75% color bars of SMPTE RP 219, in BT.709 limited range.
+        let bt709_limited = YuvColorSpace::default();
+        assert_close(convert(bt709_limited, [180, 128, 128]), [191., 191., 191.]);
+        assert_close(convert(bt709_limited, [168, 44, 136]), [191., 191., 0.]);
+        assert_close(convert(bt709_limited, [145, 147, 44]), [0., 191., 191.]);
+        assert_close(convert(bt709_limited, [63, 193, 204]), [191., 0., 191.]);
+        assert_close(convert(bt709_limited, [28, 212, 120]), [0., 0., 191.]);
+        assert_close(convert(bt709_limited, [16, 128, 128]), [0., 0., 0.]);
+        assert_close(convert(bt709_limited, [235, 128, 128]), [255., 255., 255.]);
+
+        // JPEG's full range BT.601.
+        let bt601_full = YuvColorSpace {
+            matrix: YuvMatrix::Bt601,
+            range: YuvRange::Full,
+        };
+        assert_close(convert(bt601_full, [169, 33, 144]), [191., 191., 0.]);
+        assert_close(convert(bt601_full, [0, 128, 128]), [0., 0., 0.]);
+        assert_close(convert(bt601_full, [255, 128, 128]), [255., 255., 255.]);
     }
 }

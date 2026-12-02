@@ -1370,3 +1370,74 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Surfaces
+**
+*/
+
+struct SurfaceSprite {
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+    // Where `bounds` samples the texture, in texture coordinates.
+    Bounds texture_bounds;
+    // The texture coordinates of the first (xy) and last (zw) texel centers of the visible area
+    // of each plane, so that filtering never reads the padding past it.
+    float4 luma_clamp;
+    float4 chroma_clamp;
+    // The rows of the matrix that converts (Y', Cb, Cr, 1) to R'G'B'.
+    float4 color_transform[3];
+    float opacity;
+    uint3 pad;
+};
+
+struct SurfaceFragmentInput {
+    nointerpolation uint surface_id: TEXCOORD0;
+    float4 position: SV_Position;
+    float2 texture_position: POSITION;
+};
+
+StructuredBuffer<SurfaceSprite> surface_sprites: register(t1);
+// The planes of an NV12 texture.
+Texture2D<float> t_surface_luma: register(t4);
+Texture2D<float2> t_surface_chroma: register(t5);
+SamplerState s_surface: register(s1);
+
+SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint surface_id = batch_start_index + instance_id;
+    SurfaceSprite surface = surface_sprites[surface_id];
+    ClippedVertex vertex = clip_to_mask(unit_vertex, surface.bounds, surface.content_mask);
+
+    SurfaceFragmentInput output;
+    output.surface_id = surface_id;
+    output.position = to_device_position_impl(vertex.position);
+    output.texture_position =
+        surface.texture_bounds.origin + vertex.unit_vertex * surface.texture_bounds.size;
+    return output;
+}
+
+float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
+    SurfaceSprite surface = surface_sprites[input.surface_id];
+    float2 luma_position =
+        clamp(input.texture_position, surface.luma_clamp.xy, surface.luma_clamp.zw);
+    float2 chroma_position =
+        clamp(input.texture_position, surface.chroma_clamp.xy, surface.chroma_clamp.zw);
+    float4 ycbcr = float4(
+        t_surface_luma.Sample(s_surface, luma_position),
+        t_surface_chroma.Sample(s_surface, chroma_position),
+        1.0);
+    float3 color = saturate(float3(
+        dot(surface.color_transform[0], ycbcr),
+        dot(surface.color_transform[1], ycbcr),
+        dot(surface.color_transform[2], ycbcr)));
+
+    float alpha = surface.opacity;
+    if (has_rounded_corners(surface.corner_radii)) {
+        float distance = quad_sdf(input.position.xy, surface.bounds, surface.corner_radii);
+        alpha *= saturate(0.5 - distance);
+    }
+    return float4(color, alpha);
+}
