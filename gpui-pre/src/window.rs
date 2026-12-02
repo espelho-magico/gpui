@@ -5693,6 +5693,66 @@ impl Window {
         });
     }
 
+    /// Paint a Direct3D 11 texture into the scene for the next frame at the current z-index.
+    ///
+    /// The texture's visible area is stretched over `image_bounds`. The surface shows the part of
+    /// it inside `bounds`, with `corner_radii` applied to that part.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(target_os = "windows")]
+    pub fn paint_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        texture: crate::D3D11Texture,
+    ) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let visible_bounds = bounds.intersect(&image_bounds);
+        if visible_bounds.size.width <= Pixels::ZERO
+            || visible_bounds.size.height <= Pixels::ZERO
+            || image_bounds.size.width <= Pixels::ZERO
+            || image_bounds.size.height <= Pixels::ZERO
+        {
+            return;
+        }
+
+        let visible_size = texture.visible_size();
+        let texels_per_pixel = size(
+            visible_size.width.0 as f32 / f32::from(image_bounds.size.width),
+            visible_size.height.0 as f32 / f32::from(image_bounds.size.height),
+        );
+        let texture_bounds = Bounds {
+            origin: point(
+                (visible_bounds.origin.x - image_bounds.origin.x) * texels_per_pixel.width,
+                (visible_bounds.origin.y - image_bounds.origin.y) * texels_per_pixel.height,
+            ),
+            size: size(
+                visible_bounds.size.width * texels_per_pixel.width,
+                visible_bounds.size.height * texels_per_pixel.height,
+            ),
+        }
+        .map(f32::from);
+
+        let content_mask = self.snapped_content_mask();
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(visible_bounds.size)
+            .scale(self.scale_factor());
+        let opacity = self.element_opacity();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: self.snap_bounds(visible_bounds),
+            content_mask,
+            corner_radii,
+            opacity,
+            texture,
+            texture_bounds,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {

@@ -1172,6 +1172,18 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    /// The radii of `bounds`' corners, outside of which the surface is transparent.
+    #[cfg(target_os = "windows")]
+    pub corner_radii: Corners<ScaledPixels>,
+    /// The surface's opacity, from 0 to 1.
+    #[cfg(target_os = "windows")]
+    pub opacity: f32,
+    /// The texture to show.
+    #[cfg(target_os = "windows")]
+    pub texture: crate::D3D11Texture,
+    /// The part of the texture to stretch over `bounds`, in texels.
+    #[cfg(target_os = "windows")]
+    pub texture_bounds: Bounds<f32>,
 }
 
 impl From<PaintSurface> for Primitive {
