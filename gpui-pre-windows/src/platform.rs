@@ -414,6 +414,7 @@ impl WindowsPlatform {
     /// Creates the DirectX devices that windows draw with, and starts vsync.
     fn attach_gpu(&self) -> Result<()> {
         let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        set_current_device(Some(&devices.device));
         *self.inner.state.directx_devices.borrow_mut() = Some(devices);
         self.begin_vsync_thread();
         Ok(())
@@ -427,6 +428,7 @@ impl WindowsPlatform {
             stop.store(true, Ordering::Release);
         }
         self.inner.state.directx_devices.borrow_mut().take();
+        set_current_device(None);
     }
 
     fn begin_vsync_thread(&self) {
@@ -1444,6 +1446,7 @@ impl WindowsPlatformInner {
         // The platform may have switched to headless while the device was being recovered.
         if current.is_some() {
             *current = Some(directx_devices.clone());
+            set_current_device(Some(&directx_devices.device));
         }
 
         Some(0)

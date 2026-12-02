@@ -1,6 +1,9 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
+use parking_lot::Mutex;
 use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
@@ -10,8 +13,10 @@ use windows::Win32::{
         },
         Direct3D11::{
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
+            D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
             D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+            ID3D11Multithread,
         },
         Dxgi::{
             CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
@@ -20,6 +25,43 @@ use windows::Win32::{
     },
 };
 use windows::core::Interface;
+
+/// The device GPUI renders with, and how many times it has changed; see [`current_d3d11_device`].
+static CURRENT_DEVICE: Mutex<(Option<ID3D11Device>, u64)> = Mutex::new((None, 0));
+/// The generation in [`CURRENT_DEVICE`], readable without taking its lock.
+static DEVICE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the Direct3D 11 device that GPUI renders with, and its generation. Returns `None`
+/// while GPUI has no device: before the app finishes launching, or while it runs headless.
+///
+/// Textures that [`gpui::surface`] shows, such as frames from a hardware video decoder, must be
+/// created on this device. The device has video support when the driver allows it, and its
+/// immediate context has multithread protection on, so other threads may use it too, for example
+/// to decode or copy video frames. They must not change its pipeline state (shaders, resource
+/// views, render targets, viewports and the rasterizer, blend and depth state), which GPUI owns.
+///
+/// GPUI replaces the device when it's lost, for example by a driver update or reset, and the
+/// generation then increases. Surfaces whose texture belongs to an earlier device aren't drawn, so
+/// recreate the textures on the new device. [`d3d11_device_generation`] tells cheaply whether
+/// that happened.
+pub fn current_d3d11_device() -> Option<(ID3D11Device, u64)> {
+    let current = CURRENT_DEVICE.lock();
+    current.0.clone().map(|device| (device, current.1))
+}
+
+/// Returns the generation of the device [`current_d3d11_device`] returns. It increases every
+/// time GPUI's device changes, including when GPUI drops its device to run headless.
+pub fn d3d11_device_generation() -> u64 {
+    DEVICE_GENERATION.load(Ordering::Acquire)
+}
+
+/// Publishes the device GPUI's windows render with from now on, or that there's none.
+pub(crate) fn set_current_device(device: Option<&ID3D11Device>) {
+    let mut current = CURRENT_DEVICE.lock();
+    current.0 = device.cloned();
+    current.1 += 1;
+    DEVICE_GENERATION.store(current.1, Ordering::Release);
+}
 
 pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     (0..5)
@@ -62,6 +104,7 @@ impl DirectXDevices {
             }
             _ => unreachable!(),
         }
+        enable_multithread_protection(&device_context);
 
         Ok(Self {
             adapter,
@@ -146,31 +189,23 @@ fn get_device(
     feature_level: Option<*mut D3D_FEATURE_LEVEL>,
     debug_layer_available: bool,
 ) -> Result<ID3D11Device> {
-    let mut device: Option<ID3D11Device> = None;
     let device_flags = if debug_layer_available {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
     } else {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT
     };
-    unsafe {
-        D3D11CreateDevice(
-            adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            device_flags,
-            // 4x MSAA is required for Direct3D Feature Level 10.1 or better
-            Some(&[
-                D3D_FEATURE_LEVEL_11_1,
-                D3D_FEATURE_LEVEL_11_0,
-                D3D_FEATURE_LEVEL_10_1,
-            ]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            feature_level,
-            context,
-        )?;
-    }
-    let device = device.unwrap();
+    // Video support lets a hardware video decoder share this device, so that surfaces can show its
+    // frames without copying them between devices. Some drivers refuse it.
+    let device = create_device(
+        adapter,
+        device_flags | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        context,
+        feature_level,
+    )
+    .or_else(|error| {
+        log::info!("Creating the Direct3D device without video support: {error:#}");
+        create_device(adapter, device_flags, context, feature_level)
+    })?;
     let mut data = D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS::default();
     unsafe {
         device
@@ -190,5 +225,44 @@ fn get_device(
         Err(anyhow::anyhow!(
             "Required feature StructuredBuffer is not supported by GPU/driver"
         ))
+    }
+}
+
+#[inline]
+fn create_device(
+    adapter: &IDXGIAdapter1,
+    device_flags: D3D11_CREATE_DEVICE_FLAG,
+    context: Option<*mut Option<ID3D11DeviceContext>>,
+    feature_level: Option<*mut D3D_FEATURE_LEVEL>,
+) -> Result<ID3D11Device> {
+    let mut device: Option<ID3D11Device> = None;
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            device_flags,
+            // 4x MSAA is required for Direct3D Feature Level 10.1 or better
+            Some(&[
+                D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+            ]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            feature_level,
+            context,
+        )?;
+    }
+    device.context("Direct3D created no device")
+}
+
+/// Lets threads other than GPUI's use the immediate context, as a hardware video decoder sharing
+/// the device does. Each call on the immediate context then takes a lock.
+fn enable_multithread_protection(device_context: &ID3D11DeviceContext) {
+    match device_context.cast::<ID3D11Multithread>() {
+        // Returns whether the protection was on before.
+        Ok(multithread) => _ = unsafe { multithread.SetMultithreadProtected(true) },
+        Err(error) => log::warn!("Direct3D multithread protection is unavailable: {error}"),
     }
 }
