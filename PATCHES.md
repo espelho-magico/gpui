@@ -56,3 +56,30 @@ offered as a pull request once the new GPUI repository accepts them.
 How it was tested: `provas/p1-superficie` in the app-rust repository (two 1080p60 NV12 streams,
 rounded corners, a picture-in-picture, overlays, opacity, a second window with the same texture,
 a texture from another device, checked pixel by pixel), plus `test_yuv_to_rgb_transform`.
+
+## 2. Window placement and DPI changes on Windows (`gpui-pre-windows`)
+
+Three fixes for windows with a hidden title bar (`appears_transparent`), found by the app-rust
+proof `provas/p3-janelas` on a 100% monitor and a 150% laptop panel. One commit:
+
+1. **Windows open 4 px too high.** `calculate_window_rect` and `calculate_client_rect` split the
+   border height evenly between top and bottom, but with the title bar hidden there is no top
+   border (`handle_calc_client_size` keeps the top), so all 8 px are at the bottom. A window asked
+   at y=60 had its client area at y=56. `WindowBorderOffset` now also measures the left and top
+   offsets (`ClientToScreen`), and both functions use them. The same split was wrong with the system
+   title bar, where the top border is the whole caption.
+2. **Wrong minimum size after a DPI change.** `handle_dpi_changed_msg` measured the border before
+   `SetWindowPos`, still with the old DPI's frame, so `WM_GETMINMAXINFO` held the window to
+   1344x957 instead of 1350x960 (900x640 logical at 150%) until the next change. It now measures
+   after `SetWindowPos` (with `SWP_FRAMECHANGED`); maximized, it uses the restored window's frame.
+3. **The logical size drifting on a DPI change.** Without `WM_GETDPISCALEDSIZE`, Windows scales the
+   whole window rect, invisible resize frame included: a 1200x800 client at 100% became 1802x1201
+   at 150% (1201.33x800.67 logical). The new handler keeps the logical client size and adds the
+   frame at the new DPI: 1800x1200.
+
+Not changed: a maximized window that changes DPI gets the work area as its window rect. On paper
+that leaves the client area too small, but in both tests (moving a maximized window across
+monitors, and sending it `WM_DPICHANGED`) Windows kept the right maximized rect.
+
+How it was tested: `provas/p3-janelas` passes 78 of 78 checks with this patch and 73 without it
+(placement, minimum size and size across the DPI change).

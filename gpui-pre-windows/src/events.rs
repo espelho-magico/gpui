@@ -103,6 +103,7 @@ impl WindowsWindowInner {
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
+            WM_GETDPISCALEDSIZE => self.handle_get_dpi_scaled_size_msg(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
@@ -872,6 +873,34 @@ impl WindowsWindowInner {
         }
     }
 
+    /// Sent before `WM_DPICHANGED`: the window size the window wants at the new DPI. Windows'
+    /// default scales the whole window rect, invisible resize frame included, which leaves the client
+    /// area a little off the same logical size (1201.33x800.67 instead of 1200x800 from 100% to
+    /// 150%). With the title bar hidden, the frame is ours to compute, so keep the logical client
+    /// size and add the frame at the new DPI (left, right and bottom; `handle_calc_client_size`).
+    fn handle_get_dpi_scaled_size_msg(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        if !self.hide_title_bar || self.state.is_maximized() || self.state.is_fullscreen() {
+            return None;
+        }
+        let new_dpi = wparam.loword() as u32;
+        let old_scale_factor = self.state.scale_factor.get();
+        let new_scale_factor = new_dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32;
+        let mut client = RECT::default();
+        unsafe { GetClientRect(handle, &mut client) }.log_err()?;
+        let scale = |pixels: i32| (pixels as f32 / old_scale_factor * new_scale_factor).round() as i32;
+        let width = scale(client.right - client.left);
+        let height = scale(client.bottom - client.top);
+        let new_size = unsafe { &mut *(lparam.0 as *mut SIZE) };
+        new_size.cx = width + 2 * get_frame_thicknessx(new_dpi);
+        new_size.cy = height + get_frame_thicknessy(new_dpi);
+        Some(1)
+    }
+
     fn handle_dpi_changed_msg(
         &self,
         handle: HWND,
@@ -883,7 +912,6 @@ impl WindowsWindowInner {
         let is_maximized = self.state.is_maximized();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
-        self.state.border_offset.update(handle).log_err();
 
         self.state
             .direct_manipulation
@@ -928,6 +956,8 @@ impl WindowsWindowInner {
             // this will emit `WM_SIZE` and `WM_MOVE` right here
             // even before this function returns
             // the new size is handled in `WM_SIZE`
+            // `SWP_FRAMECHANGED`: the resize frame is thicker or thinner at the new DPI, even when
+            // the suggested size happens to be the current one.
             unsafe {
                 SetWindowPos(
                     handle,
@@ -936,11 +966,27 @@ impl WindowsWindowInner {
                     rect.top,
                     width,
                     height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 )
                 .context("unable to set window position after dpi has changed")
                 .log_err();
             }
+        }
+        // Only now, with the frame at the new DPI: measured before `SetWindowPos`, the offsets were
+        // the old DPI's, and `WM_GETMINMAXINFO` held the window to the wrong minimum size (1344x957
+        // instead of 1350x960 for a 900x640 minimum at 150%) until the next DPI change.
+        if is_maximized && self.hide_title_bar {
+            // Maximized, the window rect hangs over the top too; the offsets are the restored
+            // window's, whose frame `handle_calc_client_size` defines: none at the top.
+            let dpi = new_dpi as u32;
+            let (frame_x, frame_y) = (get_frame_thicknessx(dpi), get_frame_thicknessy(dpi));
+            let offset = &self.state.border_offset;
+            offset.width_offset.set(2 * frame_x);
+            offset.height_offset.set(frame_y);
+            offset.left_offset.set(frame_x);
+            offset.top_offset.set(0);
+        } else {
+            self.state.border_offset.update(handle).log_err();
         }
 
         Some(0)
