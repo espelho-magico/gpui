@@ -1425,14 +1425,18 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
+            // loop until the in-progress draw unwinds. Asking for a frame
+            // makes the vsync thread invalidate the window again (see
             // `begin_vsync_thread`), so the deferred frame still gets drawn,
             // at most one vsync late.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            self.state.request_frame();
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        // This frame answers any pending request. GPUI asks again (the frame waker) if demand
+        // remains after it.
+        self.state.frame_requested.store(false, Ordering::Release);
 
         self.state.direct_manipulation.update();
 

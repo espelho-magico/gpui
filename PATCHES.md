@@ -161,3 +161,36 @@ How it was tested (app-rust, `RESULTADOS-F312.md` of its task F3.12):
   zero: windows no longer draw for video frames.
 - The app's UI scenarios against a test room (fullscreen 1:1 pixel checks of a color-bar video,
   picture-in-picture, pop-out windows, resizing) and its screenshot gallery.
+
+## 4. Frames only for windows that ask (Windows)
+
+The `VSyncProvider` thread waited for `DwmFlush` and invalidated every window at every vblank,
+shown or not, so every shown window got a `WM_PAINT` and ran its frame callback 144 times a second
+(on a 144 Hz primary monitor) with nothing to draw, and the thread itself woke as often with every
+window hidden in the tray. Measured in the app-rust app sitting idle: the UI thread at 197 context
+switches a second and the vsync thread at 173, more than the app's own work. GPUI already has the
+hooks that demand-driven platforms use; this implements them on Windows. One commit:
+
+- **`frame_waker` and `schedule_frame`** set a per-window "frame requested" flag and wake the vsync
+  thread. GPUI calls the waker when the window becomes dirty, and both when frame demand remains
+  after a frame (next-frame callbacks, `request_animation_frame`, scene animations).
+- **The vsync thread** invalidates only the shown windows that asked, and clears their flag. While
+  no shown window asks, it stops waiting for vblanks and sleeps until a window asks, looking at the
+  windows every 250 ms for presentability changes (cloaking sends no message) and a lost device.
+- **`draw_window`** clears the flag (the frame answers the request), and asks again when a draw is
+  deferred because another draw is on the stack; GPUI's own deferral of a re-entrant frame request
+  (`draw_in_progress`) wakes the platform too (`gpui-pre`, one line), since a demand-driven
+  platform otherwise never asks again.
+
+What changes for apps: nothing for code that notifies, requests animation frames or uses next-frame
+callbacks; a window no longer gets a free frame callback at every vblank. The high-rate-input
+"keep presenting" heuristic now only lasts while something requests frames, as on the other
+demand-driven platforms.
+
+How it was tested (app-rust, `RESULTADOS-F312.md` of its task F3.12): the app idle in a window,
+before and after: the UI thread from 198 wakes a second (0.46% of a core) to 0.04, the vsync thread
+from 173 to 4 (its 250 ms look), in a window and in the tray, and DWM from 6.8% to 3.1% of a core
+(also in the tray, with no window shown: waiting on `DwmFlush` every vblank kept it busy). The
+app-rust proofs P1, P2, P3 and P5 (windows, text input, the tray and its states: minimized, hidden,
+behind another window), its 21 UI scenarios against a test room and its pixel screenshots, which
+all depend on frames arriving when asked.

@@ -3,6 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use parking_lot::{Condvar, Mutex};
+
 use anyhow::{Context, Result};
 use gpui::FrameRequestSource;
 use gpui_util::ResultExt;
@@ -21,7 +23,42 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
 });
 
 const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
+/// How often the vsync thread looks at the windows while none of them wants a frame: often enough
+/// to notice a window being cloaked or uncloaked, which sends it no message, and a lost device.
+pub(crate) const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
+
+/// Wakes the vsync thread when a window asks for a frame. While no window wants one, the thread
+/// waits here instead of waking at every vblank (see `begin_vsync_thread`).
+pub(crate) struct FrameDemand {
+    pending: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl FrameDemand {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Wakes the vsync thread, from any thread.
+    pub(crate) fn notify(&self) {
+        *self.pending.lock() = true;
+        self.wake.notify_one();
+    }
+
+    /// Waits until [`Self::notify`] is called or `timeout` passes, and returns whether it was
+    /// called. A call made since the last wait counts.
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        let mut pending = self.pending.lock();
+        if !*pending {
+            self.wake.wait_for(&mut pending, timeout);
+        }
+        std::mem::take(&mut *pending)
+    }
+}
 
 pub(crate) struct VSyncProvider {
     interval: Duration,

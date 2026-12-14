@@ -6,7 +6,10 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once, atomic::AtomicBool},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -86,6 +89,9 @@ pub struct WindowsWindowState {
     pub invalidate_devices: Arc<AtomicBool>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// Whether the window wants a frame at the next vblank; see [`Self::request_frame`].
+    pub(crate) frame_requested: Arc<AtomicBool>,
+    frame_demand: Arc<FrameDemand>,
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
@@ -124,6 +130,7 @@ impl WindowsWindowState {
         disable_direct_composition: bool,
         invalidate_devices: Arc<AtomicBool>,
         draw_coordinator: Rc<DrawCoordinator>,
+        frame_demand: Arc<FrameDemand>,
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -190,6 +197,8 @@ impl WindowsWindowState {
             hwnd,
             invalidate_devices,
             draw_coordinator,
+            frame_requested: Arc::new(AtomicBool::new(false)),
+            frame_demand,
             direct_manipulation,
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
@@ -199,6 +208,13 @@ impl WindowsWindowState {
     #[inline]
     pub(crate) fn is_fullscreen(&self) -> bool {
         self.fullscreen.get().is_some()
+    }
+
+    /// Asks the vsync thread to invalidate the window at the next vblank, so that its frame
+    /// callback runs. The vsync thread invalidates only the windows that asked.
+    pub(crate) fn request_frame(&self) {
+        self.frame_requested.store(true, Ordering::Release);
+        self.frame_demand.notify();
     }
 
     pub(crate) fn is_maximized(&self) -> bool {
@@ -280,6 +296,7 @@ impl WindowsWindowInner {
             context.disable_direct_composition,
             context.invalidate_devices.clone(),
             context.draw_coordinator.clone(),
+            context.frame_demand.clone(),
         )?;
 
         Ok(Rc::new(Self {
@@ -431,6 +448,7 @@ struct WindowCreateContext {
     directx_devices: DirectXDevices,
     invalidate_devices: Arc<AtomicBool>,
     draw_coordinator: Rc<DrawCoordinator>,
+    frame_demand: Arc<FrameDemand>,
     parent_hwnd: Option<HWND>,
 }
 
@@ -459,6 +477,7 @@ impl WindowsWindow {
             directx_devices,
             invalidate_devices,
             draw_coordinator,
+            frame_demand,
         } = creation_info;
         register_window_class(icon);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
@@ -544,6 +563,7 @@ impl WindowsWindow {
             directx_devices,
             invalidate_devices,
             draw_coordinator,
+            frame_demand,
             parent_hwnd,
         };
         let creation_result = unsafe {
@@ -1031,6 +1051,21 @@ impl PlatformWindow for WindowsWindow {
             .callbacks
             .appearance_changed
             .set(Some(callback));
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        // GPUI calls it when the window becomes dirty, and when frame demand remains after a
+        // frame. `Weak`: the waker outlives nothing, but the window state must not keep itself.
+        let inner = Rc::downgrade(&self.0);
+        Some(Rc::new(move || {
+            if let Some(inner) = inner.upgrade() {
+                inner.state.request_frame();
+            }
+        }))
+    }
+
+    fn schedule_frame(&self) {
+        self.state.request_frame();
     }
 
     fn draw(&self, scene: &Scene) {

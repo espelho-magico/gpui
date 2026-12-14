@@ -45,6 +45,9 @@ struct TrackedWindow {
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
+    /// Whether the window wants a frame: set by its frame waker and `schedule_frame`, taken by the
+    /// vsync thread when it invalidates the window.
+    frame_requested: Arc<AtomicBool>,
 }
 
 impl TrackedWindow {
@@ -60,6 +63,8 @@ pub struct WindowsPlatform {
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    /// Wakes the `VSyncProvider` thread when a window asks for a frame.
+    frame_demand: Arc<FrameDemand>,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
@@ -276,6 +281,7 @@ impl WindowsPlatform {
             raw_window_handles,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
+            frame_demand: Arc::new(FrameDemand::new()),
             headless,
             icon,
             background_executor,
@@ -320,6 +326,7 @@ impl WindowsPlatform {
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
+            frame_demand: self.frame_demand.clone(),
         }
     }
 
@@ -426,6 +433,7 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            self.frame_demand.notify();
         }
         self.inner.state.directx_devices.borrow_mut().take();
         set_current_device(None);
@@ -442,14 +450,39 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let invalidate_devices = self.invalidate_devices.clone();
+        let frame_demand = self.frame_demand.clone();
 
+        // Each vblank, the thread invalidates the windows that asked for a frame (their frame
+        // waker, when GPUI marks them dirty, and `schedule_frame`, for next-frame callbacks and
+        // animations), and only those: `WM_PAINT` runs the window's frame callback, which costs
+        // the UI thread something even when there is nothing to draw. While no shown window wants
+        // a frame, the thread stops waiting for vblanks and sleeps until one asks, looking at the
+        // windows every `IDLE_POLL_INTERVAL` for presentability changes and a lost device.
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
                 loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
-                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(windows) = all_windows.upgrade() else {
+                        break;
+                    };
+                    let wants_frame = windows.read().iter().any(|window| {
+                        window.frame_requested.load(Ordering::Acquire)
+                            && is_window_presentable(window.as_raw())
+                    });
+                    drop(windows);
+                    // Whether a vblank passed, and how it was signaled.
+                    let vblank = if wants_frame {
+                        let signal_source = vsync_provider.wait_for_vsync();
+                        let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                        Some((signal_source, signal_at))
+                    } else {
+                        frame_demand.wait(IDLE_POLL_INTERVAL);
+                        None
+                    };
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -481,14 +514,20 @@ impl WindowsPlatform {
                             }
                             .log_err();
                         }
+                        if !presentable {
+                            // Hidden, minimized or cloaked windows may not paint until shown,
+                            // so don't latch a signal. Showing the window paints it anyway.
+                            hwnd.frame_signal.take();
+                            continue;
+                        }
+                        let Some((signal_source, signal_at)) = vblank else {
+                            continue;
+                        };
+                        if !hwnd.frame_requested.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
                         if let Some(signal_at) = signal_at {
-                            if presentable {
-                                hwnd.frame_signal.record(signal_at, signal_source);
-                            } else {
-                                // Hidden, minimized or cloaked windows may not
-                                // paint until shown, so don't latch a signal.
-                                hwnd.frame_signal.take();
-                            }
+                            hwnd.frame_signal.record(signal_at, signal_source);
                         }
                         unsafe {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
@@ -769,6 +808,7 @@ impl Platform for WindowsPlatform {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
             presentable: AtomicBool::new(false),
+            frame_requested: window.state.frame_requested.clone(),
         });
 
         Ok(Box::new(window))
@@ -1507,6 +1547,8 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) invalidate_devices: Arc<AtomicBool>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// Wakes the `VSyncProvider` thread when the window asks for a frame.
+    pub(crate) frame_demand: Arc<FrameDemand>,
 }
 
 struct PlatformWindowCreateContext {
