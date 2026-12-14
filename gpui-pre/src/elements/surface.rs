@@ -50,7 +50,7 @@ impl From<D3D11Texture> for SurfaceSource {
 /// The texture may be written while it's shown, through that device's immediate context, for
 /// example by copying a newly decoded frame into it: Direct3D runs the write after the draws
 /// already submitted, so each window shows either the earlier or the later contents, never a mix.
-/// Notify the view to draw the later ones.
+/// Notify the view to draw the later ones, or, with [`Self::with_own_visual`], present them.
 #[cfg(target_os = "windows")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct D3D11Texture {
@@ -58,6 +58,7 @@ pub struct D3D11Texture {
     texture_size: Size<DevicePixels>,
     visible_size: Size<DevicePixels>,
     color_space: YuvColorSpace,
+    own_visual: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -95,6 +96,7 @@ impl D3D11Texture {
             texture_size,
             visible_size: texture_size,
             color_space: YuvColorSpace::default(),
+            own_visual: false,
         })
     }
 
@@ -119,6 +121,25 @@ impl D3D11Texture {
         self
     }
 
+    /// Shows the texture in a DirectComposition visual of its own, beneath the window's content,
+    /// where the window can (it uses DirectComposition, and the device's video processor converts
+    /// NV12), and in the scene otherwise. The window draws a transparent hole where the surface
+    /// is, and whatever it draws over the surface composes on top.
+    ///
+    /// The video processor that fills the visual reads only textures created with
+    /// `D3D11_BIND_DECODER` or `D3D11_BIND_RENDER_TARGET` (besides the `D3D11_BIND_SHADER_RESOURCE`
+    /// every surface needs); others stay in the scene.
+    ///
+    /// New contents of the texture then reach the screen without drawing the window: write them,
+    /// and call `gpui_windows::present_d3d11_surface` with the texture, which says whether the
+    /// texture is drawn in some window's scene, whose view must be notified. Drawing the window
+    /// alone doesn't show new contents in the visual. Meant for video, where each frame would
+    /// otherwise redraw and present the whole window, and the desktop compositor compose it again.
+    pub fn with_own_visual(mut self, own_visual: bool) -> Self {
+        self.own_visual = own_visual;
+        self
+    }
+
     /// The texture.
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
@@ -137,6 +158,11 @@ impl D3D11Texture {
     /// How the texture's YUV samples convert to RGB.
     pub fn color_space(&self) -> YuvColorSpace {
         self.color_space
+    }
+
+    /// Whether the texture asks for a visual of its own; see [`Self::with_own_visual`].
+    pub fn own_visual(&self) -> bool {
+        self.own_visual
     }
 }
 

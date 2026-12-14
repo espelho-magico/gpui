@@ -45,6 +45,8 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    /// The surfaces of the last drawn scene, in visuals of their own or in the scene.
+    layers: SurfaceLayers,
     font_info: &'static FontInfo,
 
     width: u32,
@@ -117,9 +119,9 @@ impl Drop for Annotation<'_> {
 }
 
 struct DirectComposition {
-    comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
-    comp_visual: IDCompositionVisual,
+    /// The window's content visual, beneath which surfaces get visuals of their own.
+    tree: LayerTree,
 }
 
 impl DirectXRendererDevices {
@@ -184,6 +186,12 @@ impl DirectXRenderer {
                 .context("Setting swap chain for DirectComposition")?;
             Some(composition)
         };
+        let layers = SurfaceLayers::new(
+            hwnd,
+            direct_composition
+                .as_ref()
+                .and_then(|_| VideoDevice::new(&devices.device, &devices.device_context)),
+        );
 
         Ok(DirectXRenderer {
             hwnd,
@@ -193,6 +201,7 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            layers,
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
@@ -304,6 +313,8 @@ impl DirectXRenderer {
                     .log_err();
             }
 
+            // The surfaces' swap chains belong to the lost device.
+            self.layers.reset(None);
             self.direct_composition.take();
             self.devices.take();
         }
@@ -334,6 +345,11 @@ impl DirectXRenderer {
 
         self.atlas
             .handle_device_lost(&devices.device, &devices.device_context);
+        self.layers.reset(
+            direct_composition
+                .as_ref()
+                .and_then(|_| VideoDevice::new(&devices.device, &devices.device_context)),
+        );
 
         unsafe {
             devices.device_context.OMSetRenderTargets(
@@ -360,8 +376,19 @@ impl DirectXRenderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
-        self.render(scene, background_appearance)?;
-        self.present()
+        let tree = self.direct_composition.as_ref().map(|dc| &dc.tree);
+        let factory = &self
+            .devices
+            .as_ref()
+            .context("devices missing")?
+            .dxgi_factory;
+        let in_visuals = self.layers.update(&scene.surfaces, tree, factory);
+        self.render(scene, background_appearance, &in_visuals)?;
+        self.present()?;
+        // After the present, so that the visuals move with the holes in the content.
+        self.layers
+            .commit(self.direct_composition.as_ref().map(|dc| &dc.tree));
+        Ok(())
     }
 
     /// Clear the render target for `background_appearance` and encode every
@@ -369,10 +396,14 @@ impl DirectXRenderer {
     /// [`draw`](Self::draw) (which then presents) and
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
+    ///
+    /// `in_visuals` says which of the scene's surfaces are shown in visuals of their own, and
+    /// drawn as holes here.
     fn render(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
+        in_visuals: &[bool],
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(
@@ -382,7 +413,7 @@ impl DirectXRenderer {
             },
             depth_scale,
         )?;
-        self.upload_scene_buffers(scene)?;
+        self.upload_scene_buffers(scene, in_visuals)?;
 
         let annotation = self
             .devices
@@ -440,7 +471,9 @@ impl DirectXRenderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces, range),
+                PrimitiveBatch::Surfaces(range) => {
+                    self.draw_surfaces(&scene.surfaces, range, in_visuals)
+                }
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -481,7 +514,7 @@ impl DirectXRenderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
-        self.render(scene, background_appearance)?;
+        self.render(scene, background_appearance, &[])?;
 
         let devices = self.devices.as_ref().context("devices missing")?;
         let device = &devices.device;
@@ -616,7 +649,7 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
+    fn upload_scene_buffers(&mut self, scene: &Scene, in_visuals: &[bool]) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
         if !scene.shadows.is_empty() {
@@ -704,6 +737,7 @@ impl DirectXRenderer {
             &devices.device,
             &devices.device_context,
             &scene.surfaces,
+            in_visuals,
         )?;
 
         Ok(())
@@ -851,7 +885,12 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface], range: Range<usize>) -> Result<()> {
+    fn draw_surfaces(
+        &mut self,
+        surfaces: &[PaintSurface],
+        range: Range<usize>,
+        in_visuals: &[bool],
+    ) -> Result<()> {
         if range.is_empty() {
             return Ok(());
         }
@@ -865,6 +904,7 @@ impl DirectXRenderer {
                 .context("batch params buffer missing")?,
             surfaces,
             range,
+            in_visuals,
         )
     }
 
@@ -1057,22 +1097,29 @@ impl DirectXRenderPipelines {
 
 impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-        let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
-        let comp_visual = unsafe { comp_device.CreateVisual() }?;
+        let device = get_comp_device(dxgi_device)?;
+        let comp_target = unsafe { device.CreateTargetForHwnd(hwnd, false) }?;
+        // The root has no content: its children are the surfaces' visuals, added beneath the
+        // content visual (`SurfaceLayers`), and the content visual, on top.
+        let root = unsafe { device.CreateVisual() }?;
+        let content = unsafe { device.CreateVisual() }?;
+        unsafe { root.AddVisual(&content, false, None) }?;
 
         Ok(Self {
-            comp_device,
             comp_target,
-            comp_visual,
+            tree: LayerTree {
+                device,
+                root,
+                content,
+            },
         })
     }
 
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
-            self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
-            self.comp_device.Commit()?;
+            self.tree.content.SetContent(swap_chain)?;
+            self.comp_target.SetRoot(&self.tree.root)?;
+            self.tree.device.Commit()?;
         }
         Ok(())
     }
@@ -1280,6 +1327,9 @@ impl<T> PipelineState<T> {
 /// Draws [`PaintSurface`]s, converting their NV12 textures to RGB.
 struct SurfacePipeline {
     state: PipelineState<SurfaceSprite>,
+    /// For surfaces shown in visuals of their own: multiplies what's beneath by one minus the
+    /// surface's coverage, so that the visual shows through as much as the surface covers.
+    hole_blend_state: ID3D11BlendState,
     /// Clamps rather than wraps, so that filtering never blends an edge of a video with the
     /// opposite edge.
     sampler: Option<ID3D11SamplerState>,
@@ -1298,6 +1348,7 @@ impl SurfacePipeline {
                 4,
                 create_blend_state(device)?,
             )?,
+            hole_blend_state: create_hole_blend_state(device)?,
             sampler: create_sampler_state(device, D3D11_TEXTURE_ADDRESS_CLAMP)?,
             supported: can_draw_surfaces(device),
             views: SurfaceViews::default(),
@@ -1309,12 +1360,19 @@ impl SurfacePipeline {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
         surfaces: &[PaintSurface],
+        in_visuals: &[bool],
     ) -> Result<()> {
         self.views.start_frame(surfaces.is_empty());
         if surfaces.is_empty() {
             return Ok(());
         }
-        let sprites = surfaces.iter().map(SurfaceSprite::new).collect::<Vec<_>>();
+        let sprites = surfaces
+            .iter()
+            .enumerate()
+            .map(|(index, surface)| {
+                SurfaceSprite::new(surface, in_visuals.get(index).copied().unwrap_or(false))
+            })
+            .collect::<Vec<_>>();
         self.state.update_buffer(device, device_context, &sprites)
     }
 
@@ -1326,10 +1384,8 @@ impl SurfacePipeline {
         batch_params_buffer: &ID3D11Buffer,
         surfaces: &[PaintSurface],
         range: Range<usize>,
+        in_visuals: &[bool],
     ) -> Result<()> {
-        if !self.supported {
-            return Ok(());
-        }
         self.state
             .ensure_range(range.start as u32, range.len() as u32)?;
         set_pipeline_state(
@@ -1342,7 +1398,30 @@ impl SurfacePipeline {
             &self.state.depth_stencil_state,
         );
         unsafe { device_context.PSSetSamplers(1, Some(slice::from_ref(&self.sampler))) };
+        let mut hole_blend = false;
         for index in range {
+            let hole = in_visuals.get(index).copied().unwrap_or(false);
+            if hole != hole_blend {
+                hole_blend = hole;
+                let blend_state = if hole {
+                    &self.hole_blend_state
+                } else {
+                    &self.state.blend_state
+                };
+                unsafe { device_context.OMSetBlendState(blend_state, None, 0xFFFFFFFF) };
+            }
+            if hole {
+                // The shader samples nothing for a hole.
+                update_batch_start(device_context, batch_params_buffer, index as u32)?;
+                unsafe {
+                    device_context.PSSetShaderResources(4, Some(&[None, None]));
+                    device_context.DrawInstanced(4, 1, 0, 0);
+                }
+                continue;
+            }
+            if !self.supported {
+                continue;
+            }
             let Some(planes) = self.views.planes(device, surfaces[index].texture.texture()) else {
                 continue;
             };
@@ -1505,11 +1584,13 @@ struct SurfaceSprite {
     /// The rows of the matrix that converts (Y', Cb, Cr, 1) to R'G'B'.
     color_transform: [[f32; 4]; 3],
     opacity: f32,
-    pad: [u32; 3],
+    /// Nonzero when the surface is shown in a visual of its own, and drawn here as a hole.
+    hole: u32,
+    pad: [u32; 2],
 }
 
 impl SurfaceSprite {
-    fn new(surface: &PaintSurface) -> Self {
+    fn new(surface: &PaintSurface, hole: bool) -> Self {
         let texture_size = surface.texture.texture_size();
         let visible_size = surface.texture.visible_size();
         let width = texture_size.width.0 as f32;
@@ -1548,7 +1629,8 @@ impl SurfaceSprite {
             ],
             color_transform: yuv_to_rgb_transform(surface.texture.color_space()),
             opacity: surface.opacity,
-            pad: [0; 3],
+            hole: hole as u32,
+            pad: [0; 2],
         }
     }
 }
@@ -1853,6 +1935,26 @@ fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> 
     }
 }
 
+/// Multiplies the target by one minus the source alpha, color and alpha alike: clears what the
+/// source covers, as much as it covers it.
+#[inline]
+fn create_hole_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
 #[inline]
 fn create_depth_stencil_state(
     device: &ID3D11Device,
@@ -1889,11 +1991,13 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
     desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC1_COLOR;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC1_COLOR;
-    // It does not make sense to draw transparent subpixel-rendered text, since it cannot be meaningfully alpha-blended onto anything else.
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].RenderTargetWriteMask =
-        D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8 & !D3D11_COLOR_WRITE_ENABLE_ALPHA.0 as u8;
+    // Subpixel-rendered text can't be meaningfully alpha-blended onto anything else, but over the
+    // transparent hole of a surface shown in its own visual (`SurfaceLayers`) the target's alpha
+    // must still grow with the text's mean coverage, or the visual beneath would be added to the
+    // text. Over an opaque target the alpha stays one.
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_SRC1_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC1_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
 
     unsafe {
         let mut state = None;

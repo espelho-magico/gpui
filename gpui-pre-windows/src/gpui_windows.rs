@@ -13,6 +13,7 @@ mod display;
 mod events;
 mod keyboard;
 mod platform;
+mod surface_layers;
 mod system_notifications;
 mod system_settings;
 mod util;
@@ -31,6 +32,7 @@ pub(crate) use display::*;
 pub(crate) use events::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
+pub(crate) use surface_layers::*;
 pub(crate) use system_notifications::*;
 pub(crate) use system_settings::*;
 pub(crate) use util::*;
@@ -40,5 +42,6 @@ pub(crate) use wrapper::*;
 
 pub use directx_devices::{current_d3d11_device, d3d11_device_generation};
 pub use platform::WindowsPlatform;
+pub use surface_layers::present_d3d11_surface;
 
 pub(crate) use windows::Win32::Foundation::HWND;

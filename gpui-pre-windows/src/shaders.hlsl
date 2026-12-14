@@ -1309,7 +1309,9 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);
-    output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
+    // The mean coverage goes in alpha, which the blend state adds to the target's alpha.
+    float3 coverage = input.color.a * alpha_corrected;
+    output.alpha = float4(coverage, (coverage.r + coverage.g + coverage.b) / 3.0);
     return output;
 }
 
@@ -1390,7 +1392,10 @@ struct SurfaceSprite {
     // The rows of the matrix that converts (Y', Cb, Cr, 1) to R'G'B'.
     float4 color_transform[3];
     float opacity;
-    uint3 pad;
+    // Nonzero when the surface is shown in a visual of its own beneath the content: this draws
+    // its hole, with a blend state that multiplies the target by one minus the returned alpha.
+    uint hole;
+    uint2 pad;
 };
 
 struct SurfaceFragmentInput {
@@ -1421,6 +1426,14 @@ SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_i
 
 float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
     SurfaceSprite surface = surface_sprites[input.surface_id];
+    if (surface.hole != 0) {
+        float coverage = surface.opacity;
+        if (has_rounded_corners(surface.corner_radii)) {
+            float distance = quad_sdf(input.position.xy, surface.bounds, surface.corner_radii);
+            coverage *= saturate(0.5 - distance);
+        }
+        return float4(0.0, 0.0, 0.0, coverage);
+    }
     float2 luma_position =
         clamp(input.texture_position, surface.luma_clamp.xy, surface.luma_clamp.zw);
     float2 chroma_position =

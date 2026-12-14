@@ -83,3 +83,81 @@ monitors, and sending it `WM_DPICHANGED`) Windows kept the right maximized rect.
 
 How it was tested: `provas/p3-janelas` passes 78 of 78 checks with this patch and 73 without it
 (placement, minimum size and size across the DPI change).
+
+## 3. Surfaces in their own DirectComposition visuals (Windows)
+
+A window that shows video redraws and presents its whole swap chain for every video frame, and the
+desktop compositor then composes the whole window again. With two 1080p60 videos in a 1920x1125
+window that is 110 presents a second of 2.16 megapixels each: the app's UI thread draws the scene
+every time, the GPU driver does its per-present work, and DWM spent twice the CPU and three times
+the GPU it spends on Chromium showing the same two videos. Chromium gives each video its own swap
+chain beneath the page (an "underlay"), so a new frame presents only the video's swap chain. This
+patch does the same, opt-in per surface. One commit:
+
+- **`D3D11Texture::with_own_visual(true)`** (`gpui-pre`) asks for it. Off by default: drawing the
+  window no longer shows new contents of such a texture, so the app must present them (below). The
+  texture also needs `D3D11_BIND_DECODER` or `D3D11_BIND_RENDER_TARGET`, the binds the video
+  processor reads (with only `D3D11_BIND_SHADER_RESOURCE`, `CreateVideoProcessorInputView` fails
+  with `E_INVALIDARG`); without them it stays in the scene.
+- **`gpui_windows::present_d3d11_surface(&texture)`** shows the texture's current contents in every
+  visual that shows it, from any thread, without drawing any window. It returns `false` when some
+  window draws the texture in its scene instead (or none has drawn it yet), and the app then
+  notifies the views as before. Hidden and minimized windows are skipped and catch up at the next
+  present.
+- **The visual tree** (`surface_layers.rs`): the composition target's root has no content; its
+  children are a visual per surface, in scene order, and the content visual on top. Each surface's
+  visual has a composition swap chain (BGRA, `DXGI_ALPHA_MODE_IGNORE`, two buffers) the size of
+  the surface on screen, into which the device's video processor scales and converts the NV12
+  texture (`VideoProcessorBlt`, with the surface's BT.709/BT.601 limited/full color space, the
+  visible size and the `object_fit` crop as the source rectangle, and auto processing off so the
+  driver adds no "enhancements"). The video processor runs on the video context, so it never
+  touches the pipeline state GPUI owns on the immediate context.
+- **The hole:** the renderer draws a promoted surface with a blend state that multiplies the target
+  by one minus the surface's alpha (its rounded-corner coverage times its opacity), so the visual
+  shows through exactly as much as the surface would have covered, over whatever the scene drew
+  beneath it. The hole has the surface's depth, so opaque quads drawn later still cover it, and
+  everything drawn later composes over the transparent hole. Over the UI, the visual is clipped
+  to the content mask with hard edges, and the result is the same arithmetic as drawing the
+  surface in the scene.
+- **A surface over another surface's visual** (a picture-in-picture over a full-screen video)
+  can't rely on the content beneath it, which is the other surface's hole: its visual clips its own
+  rounded corners (`IDCompositionRectangleClip` radii, soft border mode) and applies its opacity
+  (an effect group). Where opaque content lies between the two (a frame around the
+  picture-in-picture), the antialiased pixels of its corners blend the lower video in once more:
+  `c(1 - c)` of the difference between the two videos, on a few pixels per corner (19 pixels of
+  one corner, at most 70 of 255, in the proof below). Being exact there would take a per-pixel
+  choice between the two clip modes.
+- **Geometry follows the scene:** offsets, clips, order and swap chain sizes change only when the
+  window draws, and are committed (`IDCompositionDevice::Commit`) right after the content's
+  present, so a moved or resized video never shows out of place. A resized swap chain is filled
+  and presented before the commit.
+- **Subpixel text over a hole:** the subpixel blend state now adds the glyph's mean coverage to the
+  target's alpha (`SRC1_ALPHA`, `INV_SRC1_ALPHA`) instead of leaving it; over an opaque target the
+  alpha stays one, so nothing changes there, and over a hole the visual beneath is no longer added
+  to the text.
+- **Fallbacks:** a surface stays in the scene, drawn as before, when the window has no
+  DirectComposition (`GPUI_DISABLE_DIRECT_COMPOSITION`), when the device has no video processor that
+  converts NV12 to BGRA (logged once per device), when its texture belongs to another device (after
+  a device loss) or lacks the binds above, and when creating its swap chain or visual fails (logged
+  once per surface, which then stays in the scene). A present that fails returns `false` and moves
+  the surface to the scene at the window's next draw. A lost device drops every visual with its
+  swap chain.
+
+Upstream: Zed's video on Windows is CPU-converted RGB in the scene; this is the piece that makes a
+GPU video surface cheap enough for an app that shows two of them all day. The API is two calls and
+a flag, and it changes nothing for surfaces that don't ask.
+
+How it was tested (app-rust, `RESULTADOS-F312.md` of its task F3.12):
+- `provas/p1-superficie --camada`: the same two windows as the scene proof, checked pixel by pixel
+  (the colors of both color spaces, rounded corners, the 1088-line padding, 50% opacity, a
+  picture-in-picture over a video, the same texture in a second window, a texture from another
+  device); every frame shown without a window draw. With `--mexer`, the window is resized and then
+  gets a `WM_DPICHANGED` to 96 DPI, and the visual follows the hole.
+- `provas/f39-medidas`, two 1080p60 lives in the real app on a 2560x1600 150% panel, interleaved
+  runs before and after the patch, and Chromium (the Electron app) the same night: the app went
+  from 22.7% to 14.6% of a core (16.4% over 10 minutes; Chromium 20.9%), DWM from 42.7% to 17.0%
+  of a core (Chromium 22.2%) and from 51% to 17% of the GPU (Chromium 17%), and the glass-to-glass
+  latency dropped by 4.5 ms, with the same frame rate. The UI thread went from 6.4% of a core to
+  zero: windows no longer draw for video frames.
+- The app's UI scenarios against a test room (fullscreen 1:1 pixel checks of a color-bar video,
+  picture-in-picture, pop-out windows, resizing) and its screenshot gallery.
