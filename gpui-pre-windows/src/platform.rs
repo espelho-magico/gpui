@@ -502,6 +502,12 @@ impl WindowsPlatform {
                         break;
                     };
                     for hwnd in all_windows.read().iter() {
+                        // A window stays in the list from its `DestroyWindow` until the platform
+                        // handles the `WM_GPUI_CLOSE_ONE_WINDOW` that `WM_DESTROY` posts: messaging
+                        // it meanwhile only logs "invalid window handle" (0x80070578).
+                        if !unsafe { IsWindow(Some(hwnd.as_raw())) }.as_bool() {
+                            continue;
+                        }
                         let presentable = is_window_presentable(hwnd.as_raw());
                         if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
                             unsafe {

@@ -194,3 +194,14 @@ from 173 to 4 (its 250 ms look), in a window and in the tray, and DWM from 6.8% 
 app-rust proofs P1, P2, P3 and P5 (windows, text input, the tray and its states: minimized, hidden,
 behind another window), its 21 UI scenarios against a test room and its pixel screenshots, which
 all depend on frames arriving when asked.
+
+## 5. Skip windows already destroyed (Windows)
+
+A window stays in the platform's list from its `DestroyWindow` (in the window's drop task) until
+the platform handles the `WM_GPUI_CLOSE_ONE_WINDOW` that `WM_DESTROY` posts. The vsync thread
+posted `WM_GPUI_PRESENTABILITY_CHANGED` and called `RedrawWindow` on it meanwhile, which logged
+"invalid window handle" (0x80070578) once or twice for every window closed. The thread now skips a
+window for which `IsWindow` is false. One commit.
+
+How it was tested: app-rust's `crates/app/examples/fechar_janela.rs`, which opens and closes
+windows and prints each error with its file and line: no error from `platform.rs` with the patch.
